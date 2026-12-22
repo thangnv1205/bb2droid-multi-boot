@@ -55,6 +55,9 @@
 #   its verdict is taken before any step towards Android (emmc_bg_start). There are no card markers and no card read. When the
 #   installed map lists marker.img (installer/phone/emmc.sh), Android's markers are read from it instead (see "markers on the
 #   internal storage"); BB10 only reads that file.
+#   storage=auto (multi-boot): both sources (SD card and eMMC) are checked independently at boot. The chooser dialog offers
+#   separate options for each available source ("Stay on BB10", "Android (SD)", "Android (eMMC)"). Success and next-boot
+#   markers are checked from both sources. The chosen source is recorded in STORAGE_TGT and used for the handoff.
 #   A launch that comes back with HANDOFF-ABORTED-CPU1-NOT-PARKED (nothing was switched) is repeated in the same watchdog
 #   window, from the card marker on, up to launch_retries times while the time left allows it (launch_again).
 # App (serve): the boot chooser app (uid 100, its own gid) writes requests to /pps/services/bb2droid/request
@@ -181,6 +184,9 @@ EBG_PID=$S/.emappid
 EBG_RC=$S/.emaprc
 EBG=0
 EMMC_LATE=0
+# multi-source (storage=auto): which sources were installed, and which one the user chose this boot
+STORAGE_SRC=   # e.g. "sd emmc" or "sd" or "emmc"
+STORAGE_TGT=   # the source chosen this boot: sd | emmc
 BIDEF=$RUNDIR/chooser-tzwdt.txt
 NL='
 '
@@ -366,14 +372,17 @@ load_cfg() {
 	cfg_word GO_CONFIRM go_confirm app app system
 	# at the boot choice, launch the app so the choice is made on its screen (1). If the app is not in front within 6 s, the dialog is used
 	cfg_word BOOT_APP boot_app 0 0 1
-	# where Android's images are, written by the installer (not changed with set or from the app): sd = the microSD card (also
-	# when there is no line), emmc = files in BB10's data partition. Another value is not replaced by a default: the preflight
-	# stops with STORAGE_WHY
+	# where Android's images are, written by the installer (not changed with set or from the app):
+	#   sd   = the microSD card (also when there is no line)
+	#   emmc = files in BB10's data partition
+	#   auto = multi-boot: detects both sources at boot, offers separate choices in the dialog
+	# Any other value is not replaced by a default: the preflight stops with STORAGE_WHY
 	v=$(cfg_raw storage); STORAGE_WHY=
 	case $v in
 	"" | sd) STORAGE=sd ;;
 	emmc) STORAGE=emmc ;;
-	*) STORAGE=bad; STORAGE_WHY="storage setting is not sd or emmc (storage=$(s_clean "$v"))" ;;
+	auto) STORAGE=auto ;;
+	*) STORAGE=bad; STORAGE_WHY="storage setting is not sd, emmc or auto (storage=$(s_clean "$v"))" ;;
 	esac
 	# a default= that is not accepted (for example ask, which older development versions read) never becomes android:
 	# BB10 and no automatic start, whatever auto= says. Only a file without the key gets the default android
@@ -738,6 +747,32 @@ card_ok() {
 	[ "$co_sig" = A02Q ] || { CARD_WHY="not the Android SD card (disk signature is not A02Q)"; return 1; }
 	return 0
 }
+
+# multi-source availability check (storage=auto). Prints the available sources space-separated.
+#   sd = card_ok() passes (disk signature A02Q)
+#   emmc = emmc_files exist AND emmc-map produces a valid map (or a cached map is unchanged)
+# In auto mode: the preflight checks both, and the chooser offers only the available ones.
+avail_sources() {
+	AS_SD=0; AS_EMMC=0
+	# check sd
+	card_ok && AS_SD=1
+	# check emmc: files exist, emmc-map produces a valid result (or cached map is unchanged)
+	ee_ok=0
+	for ee_f in $EMMC_FILES; do [ -f "$EMMC_DIR/$ee_f.img" ] || { ee_ok=1; break; }; done
+	if [ $ee_ok = 0 ] && [ -f "$EMAP" ]; then
+		if [ -f "$EMAPF" ]; then
+			# quick check: just compare sha256 of the map file (don't run the full emmc-map)
+			ee_w=$(kv "$SUMS" emmc.map)
+			ee_h=$(sha_of "$EMAPF")
+			[ -n "$ee_h" ] && [ "$ee_h" = "$ee_w" ] && AS_EMMC=1
+		fi
+		# If no cached map, run emmc-map to check (only if we're not in a time-critical path)
+		if [ $AS_EMMC = 0 ] && [ -f "$EMAP" ]; then
+			run_tool "$EMMC_MAP_S" emmc-map "$EMAP" --offset "$EMMC_OFFSET" map $EMMC_FILES > /dev/null 2>&1
+			[ "$RC" = 0 ] && emmc_verdict $? && AS_EMMC=1
+		fi
+	fi
+}
 # battery level in percent: the number after "StateOfCharge": in the JSON value of BatteryInfo in /pps/services/BattMgr/status
 #   (seen on a phone: BatteryInfo:json:{"BatteryState":"READY","BatteryStatus":{...,"StateOfCharge":100,"StateOfHealth":91}};
 #   there is no /pps/services/power/battery). Prints nothing when the object or the number cannot be read; the callers then
@@ -815,8 +850,8 @@ ok_marker_valid() {
 	return 0
 }
 try_marker() {
-	# only with the card (storage=sd): with storage=emmc there is no card to write to
-	[ "$STORAGE" = sd ] || return 0
+	# only with the card (storage=sd) or auto mode with sd target: with storage=emmc there is no card to write to
+	[ "$STORAGE" = sd ] || { [ "$STORAGE" = auto ] && [ "$STORAGE_TGT" = sd ]; } || return 0
 	[ "$ARMED" = 1 ] && is_hex64 "$ATT_NONCE" || return 0
 	# write only when card partition 1 is really mounted (otherwise that path is just a QNX folder). Symlinks are not followed
 	if [ "$TEST" != 1 ] && ! mount 2>/dev/null | awk -v m="$SDMNT" '$2 == "on" && $3 == m { f = 1 } END { exit f ? 0 : 1 }'; then
@@ -839,7 +874,7 @@ try_marker() {
 #   and nothing needs to reach the eMMC before a handoff. A marker counts once: its nonce goes to state/marker.seen (ok=,
 #   next=), and a marker whose nonce is recorded there is an old one. Only a process that can write the file can leave a
 #   marker (root on BB10, the fence's file on Android); the token keeps a marker made without the key from counting.
-em_marker_on() { [ "$STORAGE" = emmc ] && [ -f "$EMAPF" ] && emmc_files && [ "$EMMC_MARKER" = 1 ]; }
+em_marker_on() { { [ "$STORAGE" = emmc ] || { [ "$STORAGE" = auto ] && [ $AS_EMMC = 1 ]; }; } && [ -f "$EMAPF" ] && emmc_files && [ "$EMMC_MARKER" = 1 ]; }
 # the first line of a sector of marker.img -> MSLOT (empty when the file is missing or the sector holds no line)
 em_slot() {
 	MSLOT=
@@ -1065,7 +1100,8 @@ emmc_state() {
 	case ${es_l%% *} in ok | changed | failed) EMMC_STATE=${es_l%% *} ;; esac
 	return 0
 }
-# Android's storage: sd = the card (card_ok), emmc = the image files and their map (emmc_ok). STORE_WHY on failure,
+# Android's storage: sd = the card (card_ok), emmc = the image files and their map (emmc_ok).
+#   In auto mode: checks STORAGE_TGT (the source chosen by the user). STORE_WHY on failure,
 #   STORE_SOFT=1 when only the card is missing (a toast at boot instead of a notice), STORE_LOG for the app screen
 storage_ok() {
 	STORE_WHY=; STORE_SOFT=0; STORE_LOG=
@@ -1074,6 +1110,16 @@ storage_ok() {
 	emmc)
 		if [ "$EBG" = 1 ]; then emmc_bg_wait; else emmc_ok; fi && { STORE_LOG="Internal storage: the map of Android's files is unchanged"; return 0; }
 		STORE_WHY=$EMMC_WHY ;;
+	auto)
+		# In auto mode, STORAGE_TGT is set by choose() before calling android_path
+		case $STORAGE_TGT in
+		sd) card_ok && { STORE_LOG="Android SD card found"; return 0; }; STORE_WHY=$CARD_WHY; STORE_SOFT=1 ;;
+		emmc)
+			if [ "$EBG" = 1 ]; then emmc_bg_wait; else emmc_ok; fi && { STORE_LOG="Internal storage: the map of Android's files is unchanged"; return 0; }
+			STORE_WHY=$EMMC_WHY ;;
+		*) STORE_WHY="no storage target selected (STORAGE_TGT=$STORAGE_TGT)" ;;
+		esac
+		;;
 	*) STORE_WHY=$STORAGE_WHY ;;
 	esac
 	return 1
@@ -1086,7 +1132,7 @@ recheck() {
 	vf bundle "$BUNDLE" || { RECHECK_WHY="kernel bundle changed: $VF_WHY"; return 1; }
 	vf handoff-loader "$CPU" || { RECHECK_WHY="tool handoff-loader changed: $VF_WHY"; return 1; }
 	rc_x=
-	if [ "$STORAGE" = emmc ]; then
+	if [ "$STORAGE" = emmc ] || { [ "$STORAGE" = auto ] && [ "$STORAGE_TGT" = emmc ]; }; then
 		case $1 in
 		check|dry)
 			# Neither the loader's check nor its dry run writes to the eMMC, and the map is made and compared again
@@ -1098,7 +1144,12 @@ recheck() {
 			emmc_ok || { RECHECK_WHY=$EMMC_WHY; return 1; }
 			rc_x=", emmc-map and emmc.map sha256, map of the image files unchanged" ;;
 		esac
-	elif [ "$STORAGE" != sd ]; then
+	elif [ "$STORAGE" = sd ] || { [ "$STORAGE" = auto ] && [ "$STORAGE_TGT" = sd ]; }; then
+		# For sd target, no recheck of storage needed (the card was already checked in preflight/choose)
+		rc_x=""
+	elif [ "$STORAGE" = auto ]; then
+		RECHECK_WHY="no storage target selected in auto mode"; return 1
+	else
 		RECHECK_WHY=$STORAGE_WHY; return 1
 	fi
 	say "recheck OK($1): bundle and handoff-loader sha256$rc_x"
@@ -1118,8 +1169,9 @@ eval_prev() {
 	ep_ok=0
 	ep_okm=
 	ep_em=none
-	if [ "$STORAGE" = sd ]; then ep_okm=$(card_marker B2DOK.TXT) || ep_okm=; fi
-	if em_marker_on; then
+	# Check success markers from all installed sources (in auto mode, check both)
+	if [ "$STORAGE" = sd ] || { [ "$STORAGE" = auto ] && [ $AS_SD = 1 ]; }; then ep_okm=$(card_marker B2DOK.TXT) || ep_okm=; fi
+	if em_marker_on || { [ "$STORAGE" = auto ] && [ $AS_EMMC = 1 ]; }; then
 		em_ok_marker; ep_em=$MS_ST; ep_emn=$MS_N
 		case $ep_em in
 		bad) say "internal storage marker (started fine) rejected: $MS_WHY" ;;
@@ -1188,8 +1240,9 @@ eval_prev() {
 # card B2DNEXT.TXT (the "next time" left by Android). Read and deleted (once only). NEXT=bbos|android|empty
 read_next() {
 	NEXT=; NEXT_SRC=B2DNEXT.TXT=bbos
-	[ "$STORAGE" = sd ] && read_next_file
-	em_marker_on && read_next_emmc
+	# Check next-boot markers from all installed sources (in auto mode, check both)
+	if [ "$STORAGE" = sd ] || { [ "$STORAGE" = auto ] && [ $AS_SD = 1 ]; }; then read_next_file; fi
+	if em_marker_on || { [ "$STORAGE" = auto ] && [ $AS_EMMC = 1 ]; }; then read_next_emmc; fi
 	# the previous attempt's nonce is used only for this boot's marker verdict (so a copied marker cannot be replayed later)
 	if [ -f "$S/attempt.prev" ]; then
 		awk 'index($0, "nonce=") != 1' "$S/attempt.prev" > "$S/attempt.prev.new" && mv -f "$S/attempt.prev.new" "$S/attempt.prev"
@@ -1227,36 +1280,79 @@ read_next_file() {
 
 # ---------------------------------------------------------------- chooser
 # CHOICE=android|bbos, SAVE=1 (checkbox), HOW=reason. $1 = automatic start or not (1/0), $2 = the reason when not automatic
+# In auto mode (storage=auto): offers separate choices for each available Android source.
+#   CHOICE is set to "bbos" or "android", and STORAGE_TGT is set to "sd" or "emmc" when an Android source is chosen.
 choose() {
 	ch_auto=$1; ch_why=$2
-	CHOICE=; SAVE=0; HOW=
+	CHOICE=; SAVE=0; HOW=; STORAGE_TGT=
+	# Determine available sources
+	ch_sd=0; ch_emmc=0
+	if [ "$STORAGE" = auto ]; then
+		avail_sources
+		ch_sd=$AS_SD; ch_emmc=$AS_EMMC
+	elif [ "$STORAGE" = sd ]; then
+		ch_sd=1
+	elif [ "$STORAGE" = emmc ]; then
+		ch_emmc=1
+	fi
+	# If no source is available in auto mode, report it
+	if [ "$STORAGE" = auto ] && [ $ch_sd = 0 ] && [ $ch_emmc = 0 ]; then
+		CHOICE=bbos; HOW="no-android-src"; STORAGE_TGT=
+		say "chooser: no Android source available (sd=$AS_SD emmc=$AS_EMMC) -> BB10"
+		return 0
+	fi
 	if [ "$ch_auto" = 1 ]; then
 		ch_def=$DEFAULT; ch_left=$COUNTDOWN
 	else
 		ch_def=bbos; ch_left=$ASK_TIMEOUT
 	fi
-	# "Stay on BB10" is always the highlighted (Enter) button: the irreversible side (Android) is never the default button. When time runs out the default choice is taken
+	# Build buttons based on available sources
+	# "Stay on BB10" is always the highlighted (Enter) button
 	ch_idx=0
-	ch_btn=$(j_buttons "bbos=Stay on BB10" "android=Start Android")
+	if [ $ch_sd = 1 ] && [ $ch_emmc = 1 ]; then
+		# Both sources available: 3 buttons
+		ch_btn=$(j_buttons "bbos=Stay on BB10" "android_sd=Android (SD)" "android_emmc=Android (eMMC)")
+	elif [ $ch_sd = 1 ]; then
+		ch_btn=$(j_buttons "bbos=Stay on BB10" "android=Start Android")
+	else
+		ch_btn=$(j_buttons "bbos=Stay on BB10" "android=Start Android")
+	fi
 	ch_key=; [ "$SKIPKEY" = bid_minus ] && ch_key="\nHold Volume Down to stay on BB10."
 	[ "$SKIPKEY" = bid_plus ] && ch_key="\nHold Volume Up to stay on BB10."
 	if [ "$ch_auto" != 1 ]; then ch_title="Start Android?"; elif [ "$ch_def" = android ]; then ch_title="Starting Android"; else ch_title="Staying on BB10"; fi
-	ch_text() {
-		if [ "$ch_auto" != 1 ]; then
-			print -r - "Android won't start on its own: ${ch_why}.\nIf you don't choose, BB10 stays on."
-		elif [ "$ch_def" = android ]; then
-			print -r - "Starting Android (LineageOS) in ${ch_left} s...$ch_key"
-		else
-			print -r - "Staying on BB10 in ${ch_left} s.\nTap Start Android to switch."
-		fi
-	}
+	# Multi-source text
+	if [ "$STORAGE" = auto ] && [ $ch_sd = 1 ] && [ $ch_emmc = 1 ]; then
+		ch_text() {
+			if [ "$ch_auto" != 1 ]; then
+				print -r - "Android is available on SD card and internal storage. Choose one.\nIf you don't choose, BB10 stays on."
+			elif [ "$ch_def" = android ]; then
+				print -r - "Starting Android (LineageOS) in ${ch_left} s...$ch_key"
+			else
+				print -r - "Staying on BB10 in ${ch_left} s.\nTap an Android option to switch."
+			fi
+		}
+	else
+		ch_text() {
+			if [ "$ch_auto" != 1 ]; then
+				print -r - "Android won't start on its own: ${ch_why}.\nIf you don't choose, BB10 stays on."
+			elif [ "$ch_def" = android ]; then
+				print -r - "Starting Android (LineageOS) in ${ch_left} s...$ch_key"
+			else
+				print -r - "Staying on BB10 in ${ch_left} s.\nTap Start Android to switch."
+			fi
+		}
+	fi
 	app_icon_url
 	ch_desc() { j_alert "$ch_title" "$(ch_text)" "$ch_btn" "$ch_idx" "Always use this choice"; }
-	say "chooser: auto=$ch_auto default=$ch_def countdown=$ch_left${ch_why:+ why=$ch_why} shape=$DLG_SHAPE"
+	say "chooser: auto=$ch_auto default=$ch_def countdown=$ch_left${ch_why:+ why=$ch_why} shape=$DLG_SHAPE sources=sd:$ch_sd emmc:$ch_emmc"
 	# the same choice is offered on the app screen (if the app is open, the choice can be made there). Only a choice carrying the number in choose.on is accepted
 	ch_seq="$$.$(epoch)"
 	rm -f "$S/choice"; print -r - "$ch_seq" > "$S/choose.on"
-	st_put choose 1 chseq "$ch_seq" chleft "$ch_left" chdef "$ch_def" chauto "$ch_auto" chwhy "$(s_clean "$ch_why")"
+	# Include available sources in the choose status for the app
+	ch_srcinfo=""
+	[ $ch_sd = 1 ] && ch_srcinfo="sd"
+	[ $ch_emmc = 1 ] && ch_srcinfo="${ch_srcinfo:+$ch_srcinfo,}emmc"
+	st_put choose 1 chseq "$ch_seq" chleft "$ch_left" chdef "$ch_def" chauto "$ch_auto" chwhy "$(s_clean "$ch_why")" chsrc "$ch_srcinfo"
 	ch_app=0
 	if [ "$BOOT_APP" = 1 ] && app_gid; then
 		say "boot_app=1: launching the app ($APPDN)"
@@ -1269,12 +1365,17 @@ choose() {
 	if [ $ch_app = 0 ] && dlg_show "$CH_ID" AlertDialog "$(ch_desc)"; then ch_shown=1; fi
 	JA_ICON=
 	# if the chooser could not be shown (and the app is not in front either), never go to Android automatically with nobody watching
-	if [ $ch_shown = 0 ] && [ $ch_app = 0 ]; then CHOICE=bbos; HOW=no-dialog; ch_close; say "could not show the chooser -> BB10"; say "choice: $CHOICE (how=$HOW save=$SAVE)"; return 0; fi
+	if [ $ch_shown = 0 ] && [ $ch_app = 0 ]; then CHOICE=bbos; HOW=no-dialog; ch_close; say "could not show the chooser -> BB10"; say "choice: $CHOICE (how=$HOW save=$SAVE tgt=$STORAGE_TGT)"; return 0; fi
 	ch_fb=0
 	while [ "$ch_left" -gt 0 ]; do
 		if [ -f "$S/choice" ]; then
 			read -r cc_v cc_s < "$S/choice"; rm -f "$S/choice"
-			case $cc_v in android | bbos) [ "$cc_s" = "$ch_seq" ] && { CHOICE=$cc_v; HOW=app; break; } ;; esac
+			case $cc_v in
+			bbos) [ "$cc_s" = "$ch_seq" ] && { CHOICE=bbos; STORAGE_TGT=; HOW=app; break; } ;;
+			android) [ "$cc_s" = "$ch_seq" ] && { CHOICE=android; [ $ch_emmc = 1 ] && STORAGE_TGT=emmc || STORAGE_TGT=sd; HOW=app; break; } ;;
+			android:sd) [ "$cc_s" = "$ch_seq" ] && [ $ch_sd = 1 ] && { CHOICE=android; STORAGE_TGT=sd; HOW=app; break; } ;;
+			android:emmc) [ "$cc_s" = "$ch_seq" ] && [ $ch_emmc = 1 ] && { CHOICE=android; STORAGE_TGT=emmc; HOW=app; break; } ;;
+			esac
 		fi
 		# the choice was shown only in the app and the app went to the background: switch to the dialog
 		if [ $ch_app = 1 ] && ! app_fg; then
@@ -1284,7 +1385,12 @@ choose() {
 		fi
 		if [ $ch_shown = 1 ] && dlg_poll && { [ -z "$DR_ID" ] || [ "$DR_ID" = "$CH_ID" ]; }; then
 			if [ -n "$DR_CTX" ]; then
-				case $DR_CTX in android | bbos) CHOICE=$DR_CTX; SAVE=$DR_CHK; HOW=button; ch_shown=0; break ;; esac
+				case $DR_CTX in
+				bbos) CHOICE=bbos; STORAGE_TGT=; SAVE=$DR_CHK; HOW=button; ch_shown=0; break ;;
+				android_sd) CHOICE=android; STORAGE_TGT=sd; SAVE=$DR_CHK; HOW=button; ch_shown=0; break ;;
+				android_emmc) CHOICE=android; STORAGE_TGT=emmc; SAVE=$DR_CHK; HOW=button; ch_shown=0; break ;;
+				android) CHOICE=android; [ $ch_emmc = 1 ] && STORAGE_TGT=emmc || STORAGE_TGT=sd; SAVE=$DR_CHK; HOW=button; ch_shown=0; break ;;
+				esac
 			elif [ "$DR_GONE" = 1 ]; then
 				# closed without a button, by the back key for example (update answers not found), or closed by the navigator: this boot stays on BB10
 				CHOICE=bbos; HOW=closed; ch_shown=0; break
@@ -1314,10 +1420,14 @@ choose() {
 	done
 	if [ -z "$CHOICE" ]; then
 		CHOICE=$ch_def; HOW=timeout
+		# If default is android in auto mode, pick a target
+		if [ "$CHOICE" = android ] && [ -z "$STORAGE_TGT" ]; then
+			[ $ch_sd = 1 ] && STORAGE_TGT=sd || STORAGE_TGT=emmc
+		fi
 	fi
 	[ $ch_shown = 1 ] && dlg_cancel "$CH_ID"
 	ch_close
-	say "choice: $CHOICE (how=$HOW save=$SAVE)"
+	say "choice: $CHOICE (how=$HOW save=$SAVE tgt=$STORAGE_TGT)"
 }
 ch_close() { rm -f "$S/choose.on" "$S/choice"; st_put choose 0 chleft ""; }
 
@@ -1763,10 +1873,10 @@ launch_again() {
 android_path() {
 	rm -f "$S/.sdpid" "$S/.wdpid"
 	att_begin
-	say "Android path begin: fails $ATT_FB -> $((ATT_FB + 1)), armed=$ARMED"
+	say "Android path begin: fails $ATT_FB -> $((ATT_FB + 1)), armed=$ARMED target=$STORAGE_TGT"
 	if [ "$FL_ON" != 1 ]; then
 		fl_begin boot; fl_step check
-		if [ "$STORAGE" = emmc ]; then fl_log "Tools, kernel bundle and the map of the internal storage verified"; else fl_log "Tools and kernel bundle verified (sha256)"; fi
+		if [ "$STORAGE" = emmc ] || [ "$STORAGE" = auto -a "$STORAGE_TGT" = emmc ]; then fl_log "Tools, kernel bundle and the map of the internal storage verified"; else fl_log "Tools and kernel bundle verified (sha256)"; fi
 	fi
 	wait_show 300
 	cpu_step info 30 info || abort_android "self-test: handoff-loader info failed ($RES)"
@@ -1969,7 +2079,7 @@ do_boot() {
 	say "config: default=$DEFAULT auto=$AUTO_CFG boot_dialog=$BOOT_DIALOG countdown=$COUNTDOWN skip_key=$SKIPKEY armed=$ARMED pmem=$PMEM_PA park=$PARK_PA max_fails=$MAX_FAILS selftest=$SELFTEST storage=$STORAGE"
 	[ "$LOCKED_OK" = 1 ] && say "config: locked_ok=1 (test phones: the lock screen does not stop the flow)"
 	# the preflight's map of the internal storage is made meanwhile (emmc_bg_start); emmc-map only reads, it never writes to a device
-	[ "$STORAGE" = emmc ] && [ "$BOOT_DIALOG" = 1 ] && emmc_bg_start
+	{ [ "$STORAGE" = emmc ] || [ "$STORAGE" = auto ]; } && [ "$BOOT_DIALOG" = 1 ] && emmc_bg_start
 	devmode_up
 	if [ "$SETTLE_S" -gt 0 ]; then
 		say "settle ${SETTLE_S} s (meanwhile 'sh .../boot-chooser.sh disable' turns it off)"
@@ -2008,10 +2118,18 @@ do_boot() {
 		fi
 	fi
 	say "lock state: $LOCK${LOCK_RAW:+ (isDeviceLocked=$LOCK_RAW)}"
-	# preflight (storage: the card, or with storage=emmc the image files and their map)
+	# preflight (storage: the card, or with storage=emmc the image files and their map).
+	# In auto mode: the preflight checks tools and bundle, but storage is evaluated later by choose().
 	PRE_OK=1; PRE_WHY=; PRE_SOFT=0
 	if ! tools_ok; then PRE_OK=0; PRE_WHY=$TOOLS_WHY
 	elif ! bundle_ok; then PRE_OK=0; PRE_WHY=$BUNDLE_WHY
+	elif [ "$STORAGE" = auto ]; then
+		# In auto mode: just ensure the emmc background map is done, then continue (choose will check both sources)
+		if [ "$EBG" = 1 ] && ! emmc_bg_done; then
+			EMMC_LATE=1
+			say "preflight (auto): waiting for emmc-bg map before the chooser"
+		fi
+		# Don't fail preflight here - choose() will check both sources
 	elif [ "$EBG" = 1 ] && ! emmc_bg_done; then EMMC_LATE=1; PRE_WHY="(the map of the internal storage is not done yet: its verdict comes before any step towards Android)"
 	elif ! storage_ok; then PRE_OK=0; PRE_WHY=$STORE_WHY; PRE_SOFT=$STORE_SOFT
 	fi
@@ -2048,12 +2166,21 @@ do_boot() {
 		finish 0
 	fi
 	if [ "$EMMC_LATE" = 1 ]; then
-		if ! emmc_bg_done; then
-			say "waiting for the map of the internal storage before Android"
-			toast "Checking Android's files on the internal storage."
+		# Only wait for emmc-bg map if the user chose emmc target
+		if [ "$STORAGE_TGT" = emmc ]; then
+			if ! emmc_bg_done; then
+				say "waiting for the map of the internal storage before Android"
+				toast "Checking Android's files on the internal storage."
+			fi
+			storage_ok || { say "preflight (map): ok=0 $STORE_WHY"; pre_fail "$STORE_WHY" "$STORE_SOFT"; }
+			say "preflight (map): ok=1"
+		else
+			# User chose sd, no need to wait for emmc map
+			say "emmc-bg map not needed: user chose sd target"
 		fi
-		storage_ok || { say "preflight (map): ok=0 $STORE_WHY"; pre_fail "$STORE_WHY" "$STORE_SOFT"; }
-		say "preflight (map): ok=1"
+	elif [ "$STORAGE_TGT" = emmc ]; then
+		# Even if not late, verify the emmc map before launching
+		storage_ok || { say "preflight (emmc): ok=0 $STORE_WHY"; pre_fail "$STORE_WHY" "$STORE_SOFT"; }
 	fi
 	android_path
 }
@@ -2094,6 +2221,15 @@ do_go() { # $1 = app: after Start Android on the app screen (a process detached 
 	fl_log "Switch tools verified (sha256, trusted)"
 	bundle_ok || go_fail "$BUNDLE_WHY"
 	fl_log "Kernel bundle verified (sha256)"
+	# In auto mode, auto-select the storage target (prefer sd)
+	if [ "$STORAGE" = auto ]; then
+		avail_sources
+		if [ $AS_SD = 1 ]; then STORAGE_TGT=sd
+		elif [ $AS_EMMC = 1 ]; then STORAGE_TGT=emmc
+		else go_fail "No Android source available (sd=$AS_SD emmc=$AS_EMMC)"
+		fi
+		say "go(auto): selected target=$STORAGE_TGT"
+	fi
 	storage_ok || go_fail "$STORE_WHY"
 	fl_log "$STORE_LOG"
 	if [ "$go_from" = app ] && [ "$GO_CONFIRM" = system ]; then
@@ -2150,11 +2286,43 @@ do_status() {
 		elif emmc_ok; then say "map: OK, unchanged (emmc.map sha256 $(kv "$SUMS" emmc.map))"
 		else say "map: $EMMC_WHY"; fi
 		;;
+	auto)
+		say "storage: auto (multi-boot: boot chooser detects both sources and offers a choice)"
+		avail_sources
+		if [ $AS_SD = 1 ]; then say "  sd card: OK (A02Q)"
+		else say "  sd card: $CARD_WHY"; fi
+		if [ $AS_EMMC = 1 ]; then say "  internal storage: OK (map verified)"
+		else say "  internal storage: $EMMC_WHY"; fi
+		say "  available sources: $([ $AS_SD = 1 ] && print -n 'sd ' ; [ $AS_EMMC = 1 ] && print -n 'emmc')"
+		;;
 	*) say "storage: $STORAGE_WHY" ;;
 	esac
 	ds_b=$(batt_pct)
 	if [ -n "$ds_b" ]; then say "battery: ${ds_b}% (min_battery=$MIN_BATTERY)"; else say "battery: unreadable ($BATT) - the battery check is skipped"; fi
-	if em_marker_on; then
+	if [ "$STORAGE" = auto ]; then
+		# In auto mode: show marker status for both sources
+		avail_sources
+		if mk_key; then say "marker key: present (state/marker.key; shared by both sources)"; else say "marker key: missing (no markers will be accepted)"; fi
+		# SD card markers
+		if [ $AS_SD = 1 ]; then
+			sd_mk=$(card_marker B2DOK.TXT) || sd_mk=
+			say "sd card markers: B2DOK.TXT=${sd_mk:-none} B2DNEXT.TXT=$(card_marker B2DNEXT.TXT || print none)"
+		else
+			say "sd card markers: not available"
+		fi
+		# eMMC markers
+		if [ $AS_EMMC = 1 ] && [ -f "$EMAPF" ] && emmc_files && [ "$EMMC_MARKER" = 1 ]; then
+			if [ ! -f "$EMARK" ]; then say "emmc markers: marker.img is missing"
+			else
+				if em_head_ok; then ds_h=ok; else ds_h="differs from state/marker.key"; fi
+				em_ok_marker; ds_o=$MS_ST; [ "$MS_ST" = bad ] && ds_o="bad ($MS_WHY)"
+				em_next_marker; ds_n=$MS_ST; [ "$MS_ST" = bad ] && ds_n="bad ($MS_WHY)"
+				say "emmc markers: header $ds_h; started fine: $ds_o; next boot BB10: $ds_n"
+			fi
+		else
+			say "emmc markers: not available"
+		fi
+	elif em_marker_on; then
 		if mk_key; then say "marker key: present (state/marker.key; markers on the internal storage)"; else say "marker key: missing (markers on the internal storage are not accepted)"; fi
 		if [ ! -f "$EMARK" ]; then say "markers: marker.img is missing"
 		else
@@ -2234,7 +2402,7 @@ do_wake_test() {
 	$SLEEP 4
 	panel_val; say "wake-test after 5 s: brightness=$(bright) panel=$PV"
 }
-SET_KEYS="default auto boot_dialog countdown skip_key armed pmem park max_fails quick_fail_s selftest min_left_export launch_min_left verified_h min_left_export_vh launch_min_left_vh tz_cycles settle_s ask_timeout min_battery sd_prefetch_s dry_tries launch_retries loader_prio countdown_update unlock_wait_s confirm_timeout dialog_icon go_confirm boot_app locked_ok devmode_on"
+SET_KEYS="default auto boot_dialog countdown skip_key armed pmem park max_fails quick_fail_s selftest min_left_export launch_min_left verified_h min_left_export_vh launch_min_left_vh tz_cycles settle_s ask_timeout min_battery sd_prefetch_s dry_tries launch_retries loader_prio countdown_update unlock_wait_s confirm_timeout dialog_icon go_confirm boot_app locked_ok devmode_on storage"
 do_set() {
 	[ $# = 2 ] || { say "usage: set <key> <value>"; return 1; }
 	ds_ok=0
@@ -2359,11 +2527,22 @@ st_info() {
 	si_t=present; for t in sha256-file handoff-loader pmem-object tzwdt-state physmem-read; do [ -f "$DATA/$t" ] || si_t="missing ($t)"; done
 	if [ -f "$BUNDLE" ] && [ -n "$(kv "$SUMS" bundle)" ]; then si_u=present; else si_u=missing; fi
 	# storage. With storage=emmc nothing is run here (emmc_state: files there, and the last check's verdict for this map), card is
-	#   none (no card is used; the app shows it as not found) and storage and map are added at the end; with sd the line is as before
+	#   none (no card is used; the app shows it as not found) and storage and map are added at the end; with sd the line is as before.
+	#   In auto mode: report availability of both sources.
 	si_x=; si_m=
 	case $STORAGE in
 	sd) if card_ok; then si_c=ok; else si_c=missing; fi ;;
 	emmc) si_c=none; emmc_state; si_m=$EMMC_STATE; si_x=";storage=emmc;map=$si_m" ;;
+	auto)
+		avail_sources
+		si_a_sd=$AS_SD; si_a_emmc=$AS_EMMC
+		if [ $AS_SD = 1 ]; then si_c=ok; si_x=";storage=auto;sd=ok"
+		else si_c=missing; si_x=";storage=auto;sd=missing"; fi
+		if [ $AS_EMMC = 1 ]; then si_x="$si_x;emmc=ok"
+		else si_x="$si_x;emmc=missing"; fi
+		# Ready if at least one source is available
+		[ $si_a_sd = 1 ] || [ $si_a_emmc = 1 ] || { si_r=0; si_w="No Android source available. Insert the SD card or install to internal storage."; }
+		;;
 	*) si_c=none; si_x=";storage=unknown" ;;
 	esac
 	if rundir_safe; then si_f=ok; else si_f=unsafe; fi
@@ -2419,7 +2598,7 @@ req_reset() {
 }
 # only while the boot chooser is up (choose puts the number of that choice into state/choose.on)
 req_choose() {
-	case $1 in android | bbos) ;; *) return 0 ;; esac
+	case $1 in android | android:sd | android:emmc | bbos) ;; *) return 0 ;; esac
 	[ -f "$S/choose.on" ] || { st_notice "There is no boot choice to make now."; return 0; }
 	print -r - "$1 $(cat "$S/choose.on")" > "$S/choice"
 	say "serve: boot choice from the app screen: $1"

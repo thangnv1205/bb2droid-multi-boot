@@ -31,6 +31,7 @@ park=bff7b000
 # where Android's images are, written by the installer (not changed from the app or with set):
 #   sd   = the microSD card (also when there is no storage= line, as here)
 #   emmc = files in BB10's data partition (/var/bb2droid/emmc); every launch compares their map with state/emmc.map first
+#   auto = multi-boot: detects both sources at boot, offers separate choices ("Android (SD)", "Android (internal)")
 # Any other value is not replaced by a default: the flow stops in the preflight, before anything is changed
 
 # safety

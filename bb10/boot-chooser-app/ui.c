@@ -64,7 +64,7 @@ static struct {
     /* boot choice */
     int ch_on, ch_left, ch_auto;
     char ch_seq[40];
-    char ch_def[12], ch_why[160];
+    char ch_def[12], ch_why[160], ch_src[20];  /* ch_src: "sd,emmc" | "sd" | "emmc" | "" */
 } M;
 
 /* ---------------------------------------------------------------- ui state */
@@ -239,6 +239,7 @@ void ui_status(const char *t, int svc)
     M.ch_auto = attr(t, "chauto", v, sizeof v) && !strcmp(v, "1");
     attr(t, "chdef", M.ch_def, sizeof M.ch_def);
     attr(t, "chwhy", M.ch_why, sizeof M.ch_why);
+    attr(t, "chsrc", M.ch_src, sizeof M.ch_src);
 
     if (M.left != old_left || M.tw != old_tw) left_at_ms = now_ms;
     if (M.ch_left != old_ch_left || M.tw != old_tw) ch_left_at_ms = now_ms;
@@ -302,7 +303,7 @@ static canvas_t *cv;
 /* ids */
 enum { ID_START = 1, ID_SETTINGS, ID_DETAILS, ID_HOW, ID_BACK, ID_PROGRESS, ID_CANCEL, ID_DONE, ID_RETRY, ID_REFRESH,
        ID_CONF_NO, ID_CONF_YES, ID_DEF_A, ID_DEF_B, ID_AUTO, ID_CD5, ID_CD10, ID_CD20, ID_SK_M, ID_SK_P, ID_SK_N,
-       ID_BOOTDLG, ID_RESET, ID_CH_BB10, ID_CH_ANDROID };
+       ID_BOOTDLG, ID_RESET, ID_CH_BB10, ID_CH_ANDROID, ID_CH_ANDROID_SD, ID_CH_ANDROID_EMMC };
 
 static void add_btn(int id, int x, int y, int w, int h, int style, const char *label)
 {
@@ -692,25 +693,58 @@ static void scr_how(void)
 
 static void scr_choose(void)
 {
-    char head[120], t[200];
+    char head[120], t[240];
     int l = M.ch_left < 0 ? -1 : M.ch_left - (int)((now_ms - ch_left_at_ms) / 1000);
     if (l < 0 && M.ch_left >= 0) l = 0;
     topbar("Boot choice", "Boot Chooser", C_SUB);
-    gfx_round(cv, 24, 110, W - 48, 260, 18, C_CARD, 0);
+
+    /* Determine available sources */
+    int has_sd = 0, has_emmc = 0;
+    if (strstr(M.ch_src, "sd")) has_sd = 1;
+    if (strstr(M.ch_src, "emmc")) has_emmc = 1;
+    /* Fallback: if no src info, assume single source based on def */
+    if (!has_sd && !has_emmc) has_sd = 1;
+
+    int n_android = (has_sd && has_emmc) ? 2 : 1;
+    int btn_h = 80;
+    int gap = 16;
+    int total_h = (2 + n_android) * btn_h + (1 + n_android) * gap;
+    int y0 = (H - total_h) / 2;
+    if (y0 < 80) y0 = 80;
+
+    /* Header text */
     if (!M.ch_auto) snprintf(head, sizeof head, "Start Android?");
     else if (!strcmp(M.ch_def, "android")) snprintf(head, sizeof head, "Starting Android in %d s", l < 0 ? 0 : l);
     else snprintf(head, sizeof head, "Staying on BB10 in %d s", l < 0 ? 0 : l);
-    gfx_text_fit(cv, &F_HEAD, 48, 176, W - 96, C_TEXT, head);
+
+    int hdr_y = y0 - 80;
+    if (hdr_y < 40) hdr_y = 40;
+    gfx_text_fit(cv, &F_HEAD, 48, hdr_y + 30, W - 96, C_TEXT, head);
+
+    /* Body text */
     if (!M.ch_auto) snprintf(t, sizeof t, "Android won't start on its own: %s. If you don't choose, BB10 stays on.", M.ch_why[0] ? M.ch_why : "auto start is off");
+    else if (has_sd && has_emmc) snprintf(t, sizeof t, "%s", !strcmp(M.ch_def, "android") ? "Tap an Android option to switch." : "Tap Stay on BB10 to cancel, or hold the skip key.");
     else snprintf(t, sizeof t, "%s", !strcmp(M.ch_def, "android") ? "Tap Stay on BB10 to cancel, or hold the skip key." : "Tap Start Android to switch.");
-    gfx_wrap(cv, &F_BODY, 48, 226, W - 96, 36, C_SUB, t, 3);
+    gfx_wrap(cv, &F_BODY, 48, hdr_y + 72, W - 96, 36, C_SUB, t, 3);
+
     if (M.ch_auto && M.countdown > 0 && l >= 0) {
         int full = M.countdown > 0 ? M.countdown : 10, pm = 1000 - (l > full ? full : l) * 1000 / full;
-        gfx_round(cv, 48, 330, W - 96, 12, 6, C_LINE, 0);
-        if (pm > 0) gfx_round(cv, 48, 330, (W - 96) * pm / 1000 < 12 ? 12 : (W - 96) * pm / 1000, 12, 6, C_BLUE, 0);
+        gfx_round(cv, 48, y0 - 24, W - 96, 12, 6, C_LINE, 0);
+        if (pm > 0) gfx_round(cv, 48, y0 - 24, (W - 96) * pm / 1000 < 12 ? 12 : (W - 96) * pm / 1000, 12, 6, C_BLUE, 0);
     }
-    button(ID_CH_BB10, 24, 420, W - 48, 100, B_NORMAL, "Stay on BB10");
-    button(ID_CH_ANDROID, 24, 540, W - 48, 100, B_PRIMARY, "Start Android");
+
+    /* Buttons */
+    int cur_y = y0;
+    button(ID_CH_BB10, 24, cur_y, W - 48, btn_h, B_NORMAL, "Stay on BB10");
+    cur_y += btn_h + gap;
+
+    if (has_sd && has_emmc) {
+        button(ID_CH_ANDROID_SD, 24, cur_y, W - 48, btn_h, B_PRIMARY, "Android (SD card)");
+        cur_y += btn_h + gap;
+        button(ID_CH_ANDROID_EMMC, 24, cur_y, W - 48, btn_h, B_PRIMARY, "Android (internal)");
+    } else {
+        button(ID_CH_ANDROID, 24, cur_y, W - 48, btn_h, B_PRIMARY, "Start Android");
+    }
 }
 
 static void overlay_confirm(void)
@@ -826,6 +860,8 @@ static void activate(int id)
     case ID_RESET: if (M.fails > 0) { request("reset", NULL); show_banner("Resetting" ELL); } break;
     case ID_CH_BB10: request("choose", "bbos"); show_banner("Staying on BB10."); break;
     case ID_CH_ANDROID: request("choose", "android"); show_banner("Starting Android" ELL); break;
+    case ID_CH_ANDROID_SD: request("choose", "android:sd"); show_banner("Starting Android (SD)" ELL); break;
+    case ID_CH_ANDROID_EMMC: request("choose", "android:emmc"); show_banner("Starting Android (internal)" ELL); break;
     }
 }
 
@@ -889,6 +925,12 @@ void ui_key(int key)
     case S_CHOOSE:
         if (key == 'b') activate(ID_CH_BB10);
         else if (key == 'a') activate(ID_CH_ANDROID);
+        else if (key == 's') {
+            /* If both sources available, prefer sd; otherwise activate the single android button */
+            if (strstr(M.ch_src, "sd") && strstr(M.ch_src, "emmc")) activate(ID_CH_ANDROID_SD);
+            else activate(ID_CH_ANDROID);
+        }
+        else if (key == 'e' && strstr(M.ch_src, "emmc")) activate(ID_CH_ANDROID_EMMC);
         break;
     case S_NOSERVICE:
         if (key == 'r') activate(ID_RETRY);
